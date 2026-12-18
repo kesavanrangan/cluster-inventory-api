@@ -381,6 +381,61 @@ func TestUnitSharedNameBaseDoesNotConnectDecisions(t *testing.T) {
 	}
 }
 
+func TestUnitSliceNameBaseSharedByDifferentDecisionKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		secondRevision string
+		claimNames     bool
+		names          Outcome
+		result         Result
+	}{
+		{"claimed", "old", true, NotSupported, Failure},
+		{"unclaimed", "old", false, NotSupported, Success},
+		{"different revisions", "new", true, Passed, Success},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first, second := decisionSlice(0, "a"), decisionSlice(1, "a")
+			first.Labels = map[string]string{cp.DecisionKeyLabel: "east", decisionRevisionLabel: "old"}
+			second.Labels = map[string]string{cp.DecisionKeyLabel: "west", decisionRevisionLabel: tc.secondRevision}
+			o, _, _ := decisionOptions(t, first, second)
+			if tc.claimNames {
+				o.SupportedFeatures = []string{DeterministicSliceNames}
+			}
+			r, err := Run(context.Background(), o)
+			for _, id := range []string{CheckDecisionKeyCorrelation, CheckReferenceUniqueness} {
+				if got := findResult(t, r, id); got.Outcome != Passed {
+					t.Errorf("independent decisions failed %s: %+v", id, got)
+				}
+			}
+			names := findResult(t, r, CheckSliceNameMatchesIndex)
+			if names.Outcome != tc.names || r.Result != tc.result || (err == nil) != (tc.result == Success) {
+				t.Fatalf("name check=%+v, result=%s, err=%v", names, r.Result, err)
+			}
+		})
+	}
+}
+
+func TestUnitPlainNamesAloneLeaveSliceNamingUnverified(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		features []string
+		result   Result
+	}{
+		{"claimed", []string{DeterministicSliceNames}, Partial},
+		{"unclaimed", nil, Success},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, _, _ := decisionOptions(t, sampleDecision("job", testScheduler), sampleDecision("app-last", testScheduler))
+			o.SupportedFeatures = tc.features
+			r, err := Run(context.Background(), o)
+			names := findResult(t, r, CheckSliceNameMatchesIndex)
+			if names.Outcome != Skipped || r.Result != tc.result || (err == nil) != (tc.result == Success) {
+				t.Fatalf("name check=%+v, result=%s, err=%v", names, r.Result, err)
+			}
+		})
+	}
+}
+
 func TestUnitZeroPaddedSliceIndexes(t *testing.T) {
 	for _, labeled := range []bool{false, true} {
 		t.Run("index-label="+strconv.FormatBool(labeled), func(t *testing.T) {
@@ -713,7 +768,13 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 		{
 			name:      "a lone slice with a plain name has no slice number to carry",
 			decisions: []runtime.Object{renamed(unindexed(decisionSlice(0, "a")), "app-last")},
-			id:        CheckSliceNameMatchesIndex, out: Passed,
+			id:        CheckSliceNameMatchesIndex, out: Skipped,
+		},
+		{
+			name: "a plain name alongside a numbered decision",
+			decisions: []runtime.Object{sampleDecision("plain", testScheduler),
+				decisionSlice(0, "a"), decisionSlice(1, "b")},
+			id: CheckSliceNameMatchesIndex, out: Passed,
 		},
 		{
 			name: "a plain name inside a multi-slice decision",

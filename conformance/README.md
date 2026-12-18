@@ -88,9 +88,11 @@ that slice fails the check. If key `job` has indexes 0 and 2 and the observer
 cannot identify slice 1 with that key, the check is skipped. This gives an
 otherwise passing report a partial result even when ordering is unclaimed.
 
-Slice names never change a required check. Claiming `DeterministicSliceNames` only
-turns on the naming check, which groups slices by key or by a shared name base within
-one revision and compares their names.
+Only `DeterministicSliceNames` groups slices by name as well as by key. Within
+one revision, a consumer grouping by name would combine `job-0` and `job-1`
+even if their `decision-key` values were `east` and `west`. The naming check
+reports this conflict as `not-supported`. It affects the overall result only
+when the scheduler claims the feature.
 
 #### Out of scope for PlacementDecision
 
@@ -204,7 +206,12 @@ PlacementDecision features:
 | `WorkloadScopedDecisions` | At least one decision uses `placement-key`. Within each decision using it, every slice carries the same non-empty value. Independent decisions can omit the label. |
 | `SchedulerName` | Every slice reports `schedulerName` |
 | `DecisionReason` | Every decision entry reports a `reason`. The check is skipped if all observed slices are empty. |
-| `DeterministicSliceNames` | Within a decision revision, slice names share a base and identify distinct decimal indexes. For example, `job-001` matches a `decision-index` of `1`. A second slice named `job-1` would identify the same position. A decision of one slice with no index label is not checked. |
+| `DeterministicSliceNames` | Within a decision revision, slice names share a base and identify distinct decimal indexes. For example, `job-001` matches a `decision-index` of `1`. A second slice named `job-1` would identify the same position. |
+
+The naming check ignores a single-slice decision such as `app-last` when it has
+neither a numeric suffix nor a `decision-index` label. If that leaves no names
+to verify, the check is skipped. An otherwise passing run is then `partial`
+when the scheduler claims `DeterministicSliceNames`.
 
 Ordering deviations affect the overall result when the scheduler claims
 `OrderedDecisionSlices`. A single slice at index 0 leaves ordering unverified.
