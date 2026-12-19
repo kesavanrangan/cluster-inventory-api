@@ -74,6 +74,71 @@ func TestUnitCustomTransportKeepsCompletedListOnCancellation(t *testing.T) {
 	}
 }
 
+func TestUnitFileTokenKeepsCompletedUnauthorizedResponse(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client := restfake.CreateHTTPClient(func(*http.Request) (*http.Response, error) {
+		cancel()
+		return &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(
+				`{"kind":"Status","apiVersion":"v1","status":"Failure","code":401,"message":"expired file token"}`)),
+		}, nil
+	})
+	token := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(token, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	o, _, _ := sampleOptions()
+	o.Kubernetes, o.ClusterInventory = nil, nil
+	o.Config = &rest.Config{Host: "https://hub.example", Transport: client.Transport, BearerTokenFile: token}
+	r, err := Run(ctx, o)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(strings.Join(r.Errors, " "), "expired file token") {
+		t.Fatalf("lost authentication failure or cancellation: %v, %v", err, r.Errors)
+	}
+}
+
+func TestUnitUnauthorizedResponseSurvivesBlockedRefresh(t *testing.T) {
+	// Simulate the credential wrapper waiting for new credentials after
+	// its transport has returned an HTTP 401 to it.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	release := make(chan struct{})
+	defer close(release)
+	body, writer := io.Pipe()
+	defer func() { _ = body.Close() }()
+	go func() {
+		// Deliver the body after the headers. Cancel only once the client
+		// has consumed it, while the refresh is still waiting.
+		_, _ = io.WriteString(writer,
+			`{"kind":"Status","apiVersion":"v1","status":"Failure","code":401,"message":"expired credential"}`)
+		cancel()
+		_ = writer.Close()
+	}()
+	server := restfake.CreateHTTPClient(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       body,
+		}, nil
+	})
+	inner := authenticatedTransport{RoundTripper: server.Transport, refreshOnUnauthorized: true}
+	refresh := restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+		resp, err := inner.RoundTrip(req)
+		<-release
+		return resp, err
+	})
+	o, _, _ := sampleOptions()
+	o.Kubernetes, o.ClusterInventory = nil, nil
+	o.Config = &rest.Config{Host: "https://hub.example", Transport: observationTransport{refresh.Transport}}
+	result := waitObservation(t, startObservation(ctx, o))
+	if !errors.Is(result.err, context.Canceled) ||
+		!strings.Contains(strings.Join(result.report.Errors, " "), "expired credential") {
+		t.Fatalf("lost rejection during refresh: %v, %v", result.err, result.report.Errors)
+	}
+}
+
 func TestUnitKubeconfigReadRespectsObservationDeadline(t *testing.T) {
 	// Hold the writer open to simulate an unresponsive credential source.
 	read, write, err := os.Pipe()

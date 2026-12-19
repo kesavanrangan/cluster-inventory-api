@@ -28,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	cp "sigs.k8s.io/cluster-inventory-api/apis/v1alpha2"
+	inventoryclient "sigs.k8s.io/cluster-inventory-api/client/clientset/versioned/typed/apis/v1alpha2"
 )
 
 const (
@@ -203,6 +204,16 @@ type decisionSnapshot struct {
 	unlisted map[string]bool
 }
 
+func listPlacementDecisions(ctx context.Context, o Options) (*cp.PlacementDecisionList, error) {
+	decisions, err := clientFor(ctx, func() inventoryclient.PlacementDecisionInterface {
+		return o.ClusterInventory.ApisV1alpha2().PlacementDecisions(o.DecisionNamespace)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return decisions.List(ctx, metav1.ListOptions{})
+}
+
 func observePlacementDecisions(
 	ctx context.Context,
 	o Options,
@@ -217,14 +228,8 @@ func observePlacementDecisions(
 	s.listError = s.apiError
 	needsList := len(checks) != 1 || !checks[CheckPlacementDecisionNamespaced]
 	if s.apiError == nil && needsList {
-		s.listError = ctx.Err()
-	}
-	if s.listError == nil && needsList {
 		var list *cp.PlacementDecisionList
-		list, s.listError = o.ClusterInventory.ApisV1alpha2().PlacementDecisions(o.DecisionNamespace).List(
-			ctx,
-			metav1.ListOptions{},
-		)
+		list, s.listError = listPlacementDecisions(ctx, o)
 		if s.listError == nil {
 			slices.SortFunc(list.Items, func(a, b cp.PlacementDecision) int { return strings.Compare(a.Name, b.Name) })
 			s.namespaceDecisions = list.Items
@@ -315,7 +320,7 @@ func (s *decisionSnapshot) listReferencedProfiles(ctx context.Context, o Options
 			s.unlisted[namespace] = true
 			continue
 		}
-		list, err := o.ClusterInventory.ApisV1alpha2().ClusterProfiles(namespace).List(ctx, metav1.ListOptions{})
+		list, err := listClusterProfiles(ctx, o, namespace)
 		if err != nil {
 			limited = rateLimitExceedsDeadline(ctx, err)
 			s.profileErrors[namespace] = err

@@ -557,6 +557,23 @@ func (t observationTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	}
 }
 
+// Injected clientsets may initialize clients lazily, without a context.
+// Bound only the lookup. The request itself takes a context and may return
+// useful evidence even if cancellation arrives as it completes.
+func clientFor[T any](ctx context.Context, get func() T) (T, error) {
+	client, err := awaitClientCall(ctx, func() (T, error) { return get(), nil })
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return client, observationContextError(ctx, err)
+	}
+	if any(client) == nil {
+		return client, errors.New("clientset returned a nil client")
+	}
+	return client, nil
+}
+
 // Loading configuration, initializing transports and discovery methods lack
 // a context parameter. They can finish after the caller stops waiting.
 func awaitClientCall[T any](ctx context.Context, observe func() (T, error)) (T, error) {
@@ -571,7 +588,11 @@ func awaitClientCall[T any](ctx context.Context, observe func() (T, error)) (T, 
 	done := make(chan result, 1)
 	go func() {
 		value, err := observe()
-		done <- result{value: value, err: err}
+		// A context-free call can return after cancellation. Do not let
+		// the order in which the waiter runs turn a late error into evidence.
+		if ctx.Err() == nil {
+			done <- result{value: value, err: err}
+		}
 	}()
 	select {
 	case <-ctx.Done():
