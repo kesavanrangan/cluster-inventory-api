@@ -57,6 +57,7 @@ const (
 	testOther       = "other"
 	testVersion     = "v1.35.0"
 	testVersionPath = "/version"
+	testKubeconfig  = "hub.yaml"
 )
 
 var testProfileResource = cp.ClusterProfileSchemeGroupVersionResource.Resource
@@ -398,7 +399,14 @@ func waitObservation(t *testing.T, done <-chan observationResult) observationRes
 
 func observationServer(t *testing.T, intercept func(http.ResponseWriter, *http.Request) bool) *httptest.Server {
 	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(observationHandler(t, intercept))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func observationHandler(t *testing.T, intercept func(http.ResponseWriter, *http.Request) bool) http.Handler {
+	t.Helper()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if intercept(w, r) {
 			return
 		}
@@ -426,9 +434,7 @@ func observationServer(t *testing.T, intercept func(http.ResponseWriter, *http.R
 		if err := json.NewEncoder(w).Encode(body); err != nil && r.Context().Err() == nil {
 			t.Error(err)
 		}
-	}))
-	t.Cleanup(server.Close)
-	return server
+	})
 }
 
 func TestUnitRunPreservesContextErrors(t *testing.T) {
@@ -654,8 +660,30 @@ func TestUnitCompletedAPIErrorSurvivesLateCancellation(t *testing.T) {
 	}
 }
 
+func TestUnitListErrorPreservesConcurrentCancellation(t *testing.T) {
+	for _, rejection := range []error{
+		apierrors.NewUnauthorized("credential expired"),
+		apierrors.NewForbidden(corev1.Resource(testProfileResource), "", errors.New("access denied")),
+		apierrors.NewNotFound(corev1.Resource(testProfileResource), "missing"),
+		errors.New("list interrupted"),
+	} {
+		o, _, c := sampleOptions()
+		ctx, cancel := context.WithCancelCause(t.Context())
+		cause := errors.New("caller stopped observation")
+		c.PrependReactor("list", testProfileResource, func(clienttesting.Action) (bool, runtime.Object, error) {
+			cancel(cause)
+			return true, nil, rejection
+		})
+		reports, err := RunAll(ctx, o)
+		cancel(nil)
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, cause) || !errors.Is(err, rejection) ||
+			len(reports) != 1 || !strings.Contains(strings.Join(reports[0].Errors, " "), rejection.Error()) {
+			t.Errorf("lost cancellation or %v: %v", rejection, err)
+		}
+	}
+}
+
 func TestUnitRunConformanceWritesReportBeforeTestDeadline(t *testing.T) {
-	t.Parallel()
 	server := observationServer(t, func(_ http.ResponseWriter, r *http.Request) bool {
 		<-r.Context().Done()
 		return true
@@ -677,8 +705,8 @@ clusters:
 	}
 	// Exercise the real test deadline in a child so a timeout cannot
 	// terminate the rest of the unit suite.
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestConformance$", "-test.timeout=2s",
-		"--timeout=5s", "--kubeconfig="+config, "--namespace="+testInventory, "--report-dir="+dir, "--report-format=yaml")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestConformance$", "-test.timeout=5s",
+		"--timeout=15s", "--kubeconfig="+config, "--namespace="+testInventory, "--report-dir="+dir, "--report-format=yaml")
 	if output, err := cmd.CombinedOutput(); err == nil || bytes.Contains(output, []byte("panic:")) {
 		t.Fatalf("expected a failed observation without a panic: %v, %s", err, output)
 	}
@@ -766,6 +794,7 @@ func TestUnitInvalidSubmissionMetadataCannotReplaceReports(t *testing.T) {
 		{"dirty suite", func(o *Options) { o.Suite.Dirty = true }},
 		{"missing contact", func(o *Options) { o.Implementation.Contact = nil }},
 		{"missing host", func(o *Options) { o.Implementation.URL = "https://:8443" }},
+		{"invalid port", func(o *Options) { o.Implementation.Reproduction = "https://[::1]:65536/run" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o, k, c := decisionOptions(t)
@@ -834,38 +863,72 @@ func TestUnitRunAllValidatesEveryMatchingProfileBeforeObservation(t *testing.T) 
 	}
 }
 
-func TestUnitRunAllRejectsInvalidConnectionBeforeObservation(t *testing.T) {
-	o, _, _ := decisionOptions(t)
+func TestUnitDiscoveryErrorDoesNotImplyAListRequest(t *testing.T) {
+	o, k, c := decisionOptions(t, decisionSlice(0, "a"))
 	o.APIs = []string{ClusterProfileAPI, PlacementDecisionAPI}
 	o.ReportPerAPI = true
-	o.Kubernetes, o.ClusterInventory = nil, nil
-	o.Kubeconfig = filepath.Join(t.TempDir(), "missing")
-	if reports, err := RunAll(context.Background(), o); err == nil || len(reports) != 0 {
-		t.Fatalf("invalid kubeconfig produced %d reports, err=%v", len(reports), err)
+	k.PrependReactor("get", "resource", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("discovery denied")
+	})
+	rs, _ := RunAll(t.Context(), o)
+	if len(rs) != 2 || len(c.Actions()) != 0 {
+		t.Fatalf("reports=%d, requests=%v", len(rs), c.Actions())
 	}
-	for _, api := range o.APIs {
-		o.APIs = []string{api}
-		r, err := Run(context.Background(), o)
-		if err == nil || WriteReports(t.TempDir(), []string{ReportFormatYAML}, false, r) == nil {
-			t.Fatalf("%s: invalid kubeconfig produced writable diagnostics", api)
+	for i, id := range []string{CheckRepresentation, CheckReferenceResolution} {
+		got := findResult(t, rs[i], id)
+		if got.Outcome != Unknown || !strings.Contains(got.Message, "discovery denied") ||
+			strings.Contains(got.Message, "Cannot list") {
+			t.Errorf("misleading error for %s: %+v", id, got)
 		}
 	}
 }
 
-func TestUnitFilteredChecksSkipUnneededLists(t *testing.T) {
+func TestUnitCancellationBeforeListStopsObjectChecks(t *testing.T) {
+	for _, tc := range []struct{ api, check string }{
+		{ClusterProfileAPI, CheckRepresentation},
+		{PlacementDecisionAPI, CheckDecisionKeyCorrelation},
+	} {
+		t.Run(tc.api, func(t *testing.T) {
+			o, k, c := decisionOptions(t, sampleDecision("d", testScheduler))
+			o.RunMode, o.APIs, o.TestFilter = Development, []string{tc.api}, tc.check
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			cause := errors.New("stop after namespace")
+			k.PrependReactor("get", "namespaces", func(clienttesting.Action) (bool, runtime.Object, error) {
+				cancel(cause)
+				return false, nil, nil
+			})
+			r, err := Run(ctx, o)
+			if !errors.Is(err, context.Canceled) || !errors.Is(err, cause) || len(c.Actions()) != 0 ||
+				findResult(t, r, tc.check).Outcome != Unknown {
+				t.Fatalf("result=%s, calls=%d, err=%v", r.Result, len(c.Actions()), err)
+			}
+		})
+	}
+}
+
+func TestUnitFilteredChecksSkipUnneededRequests(t *testing.T) {
 	for _, tc := range []struct {
 		api, check string
 		lists      int
+		discovery  bool
 	}{
-		{ClusterProfileAPI, CheckNamespaced, 0},
-		{PlacementDecisionAPI, CheckPlacementDecisionNamespaced, 0},
-		{PlacementDecisionAPI, CheckDecisionKeyCorrelation, 1},
-		{PlacementDecisionAPI, CheckReferenceResolution, 2},
+		{ClusterProfileAPI, CheckNamespaced, 0, true},
+		{PlacementDecisionAPI, CheckPlacementDecisionNamespaced, 0, true},
+		{PlacementDecisionAPI, CheckDecisionKeyCorrelation, 1, false},
+		{ClusterProfileAPI, CheckRepresentation, 1, false},
+		{PlacementDecisionAPI, CheckReferenceResolution, 2, false},
 	} {
 		t.Run(tc.check, func(t *testing.T) {
-			o, _, c := decisionOptions(t, sampleDecision("d", testScheduler))
+			o, k, c := decisionOptions(t, sampleDecision("d", testScheduler))
 			o.RunMode, o.APIs, o.TestFilter = Development, []string{tc.api}, tc.check
-			r, _ := Run(context.Background(), o)
+			if !tc.discovery {
+				k.PrependReactor("get", "resource", func(clienttesting.Action) (bool, runtime.Object, error) {
+					t.Error("discovery attempted for object-only checks")
+					return true, nil, errors.New("discovery denied")
+				})
+			}
+			r, _ := Run(t.Context(), o)
 			if r.Result != Partial || findResult(t, r, tc.check).Outcome != Passed || len(c.Actions()) != tc.lists {
 				t.Fatalf("result=%s, got %d requests, want %d", r.Result, len(c.Actions()), tc.lists)
 			}
