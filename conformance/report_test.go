@@ -19,10 +19,13 @@ package conformance
 import (
 	"bytes"
 	"context"
+	"html/template"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	cp "sigs.k8s.io/cluster-inventory-api/apis/v1alpha2"
 )
 
 func completeReport(t *testing.T) ConformanceReport {
@@ -58,6 +61,14 @@ func TestUnitSubmissionAcceptance(t *testing.T) {
 		{"empty outcome reason", func(r *ConformanceReport) { r.Profiles[0].Tests[0].Outcome = Skipped; finish(r) }},
 		{"development result", func(r *ConformanceReport) { r.RunMode = Development }},
 		{"no observed profiles", func(r *ConformanceReport) { r.Environment.ObservedProfiles = nil }},
+		{"missing expected members", func(r *ConformanceReport) { r.Environment.ExpectedClusters = 100 }},
+		{"invalid observed name", func(r *ConformanceReport) { r.Environment.ObservedProfiles[0].Name = "a/b" }},
+		{"blank UID", func(r *ConformanceReport) { r.Environment.ObservedProfiles[0].UID = " " }},
+		{"blank resource version", func(r *ConformanceReport) { r.Environment.ObservedProfiles[0].ResourceVersion = " " }},
+		{"blank Kubernetes version", func(r *ConformanceReport) { r.Environment.KubernetesVersion = " " }},
+		{"unexpanded variable", func(r *ConformanceReport) { r.Implementation.URL = "https://$ORG/project" }},
+		{"placeholder host", func(r *ConformanceReport) { r.Implementation.URL = "https://<org>/project" }},
+		{"ambiguous port", func(r *ConformanceReport) { r.Implementation.URL = "http://host:8000:9000" }},
 		{"unknown environment", func(r *ConformanceReport) { r.Environment.KubernetesVersion = "" }},
 		{"failure", func(r *ConformanceReport) {
 			r.Profiles[0].Tests[0].Outcome = Failed
@@ -90,11 +101,423 @@ func TestUnitSubmissionAcceptance(t *testing.T) {
 	}
 }
 
+func TestUnitSubmissionRejectsFilteredChecks(t *testing.T) {
+	o, _, _ := sampleOptions(sampleProfile("a", testInventory, "id-a"))
+	o.RunMode, o.TestFilter, o.SupportedFeatures = Development, RequiredLabel, nil
+	r, err := Run(t.Context(), o)
+	if err != nil || r.Result != Success || r.Profiles[0].Statistics.Skipped == 0 {
+		t.Fatalf("expected filtered development success, got %s: %v", r.Result, err)
+	}
+	r.RunMode = Submission
+	if err := ValidateReport(r, true); err == nil {
+		t.Error("accepted a filtered development run as a submission")
+	}
+	dir := t.TempDir()
+	if err := WriteReports(dir, []string{ReportFormatYAML}, false, r); err != nil {
+		t.Fatal(err)
+	}
+	var matrix bytes.Buffer
+	if err := GenerateMatrix(dir, &matrix); err == nil || matrix.Len() != 0 {
+		t.Fatal("matrix accepted filtered checks")
+	}
+}
+
+func TestUnitSelectLegacyClusterManager(t *testing.T) {
+	for _, manager := range []string{"-legacy-manager", "legacy/manager"} {
+		t.Run(manager, func(t *testing.T) {
+			// Profiles created through v1alpha1 may have a manager name that
+			// cannot be represented in the optional manager label.
+			legacy := sampleProfile("legacy", testInventory, "legacy-id")
+			legacy.Spec.ClusterManager.Name = manager
+			delete(legacy.Labels, cp.LabelClusterManagerKey)
+			o, _, _ := sampleOptions(legacy, sampleProfile("other", testInventory, "other-id"))
+			o.ClusterManager = manager
+			o.ExpectedClusters = 1
+			o.SupportedFeatures = nil
+			reports, err := RunAll(t.Context(), o)
+			if err != nil || len(reports) != 1 || reports[0].Result != Success {
+				t.Fatalf("legacy manager selection returned %d reports, err=%v", len(reports), err)
+			}
+			r := reports[0]
+			if r.Environment.ClusterManager != manager {
+				t.Fatalf("report lost the manager filter %q", manager)
+			}
+			if err := ValidateReport(r, true); err != nil {
+				t.Fatalf("legacy manager submission: %v", err)
+			}
+			dir := t.TempDir()
+			if err := WriteReports(dir, []string{ReportFormatYAML}, false, r); err != nil {
+				t.Fatal(err)
+			}
+			var matrix bytes.Buffer
+			if err := GenerateMatrix(dir, &matrix); err != nil {
+				t.Fatalf("legacy manager matrix: %v", err)
+			}
+		})
+	}
+}
+
+func TestUnitSubmissionCountsOnlyManagedProfiles(t *testing.T) {
+	other := sampleProfile("b", testInventory, "id-b")
+	other.Spec.ClusterManager.Name = testOther
+	other.Labels[cp.LabelClusterManagerKey] = testOther
+	o, _, _ := sampleOptions(sampleProfile("a", testInventory, "id-a"), other)
+	o.ExpectedClusters = 1
+	r, err := Run(t.Context(), o)
+	if err != nil || len(r.Environment.ObservedProfiles) != 2 {
+		t.Fatalf("profiles outside the selected manager should be allowed: %v", err)
+	}
+	r.Environment.ClusterManager = ""
+	dir := t.TempDir()
+	if err := WriteReports(dir, []string{ReportFormatYAML}, false, r); err != nil {
+		t.Fatal(err)
+	}
+	var matrix bytes.Buffer
+	if err := GenerateMatrix(dir, &matrix); err == nil || matrix.Len() != 0 {
+		t.Fatal("matrix accepted a count inconsistent with the unfiltered inventory")
+	}
+}
+
+func TestUnitSubmissionRequiresSchedulerMatch(t *testing.T) {
+	o, _, _ := decisionOptions(t, sampleDecision("plain", ""))
+	o.SchedulerName = ""
+	r, err := Run(t.Context(), o)
+	if err != nil || findResult(t, r, CheckSchedulerNamePresence).Outcome != NotSupported {
+		t.Fatalf("unfiltered decision without a scheduler name: %v", err)
+	}
+	r.Environment.SchedulerName = testScheduler
+	if err := ValidateReport(r, true); err == nil {
+		t.Error("accepted a scheduler filter with only one unnamed decision")
+	}
+	dir := t.TempDir()
+	if err := WriteReports(dir, []string{ReportFormatYAML}, false, r); err != nil {
+		t.Fatal(err)
+	}
+	var matrix bytes.Buffer
+	if err := GenerateMatrix(dir, &matrix); err == nil || matrix.Len() != 0 {
+		t.Error("matrix accepted a scheduler filter without a matching decision")
+	}
+
+	// A matching slice selects its entire revision, including unnamed siblings.
+	sibling := decisionSlice(1, "b")
+	sibling.SchedulerName = ""
+	o, _, _ = decisionOptions(t, decisionSlice(0, "a"), sibling)
+	if _, err := Run(t.Context(), o); err != nil {
+		t.Fatalf("rejected an unnamed sibling of a matching slice: %v", err)
+	}
+}
+
+func TestUnitSubmissionRequiresEvidenceForSliceChecks(t *testing.T) {
+	o, _, _ := decisionOptions(t, decisionSlice(0, "a"), decisionSlice(1, "b"), sampleDecision("plain", testScheduler))
+	o.SupportedFeatures = []string{OrderedDecisionSlices, DeterministicSliceNames}
+	r, err := Run(t.Context(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed := r.Environment.ObservedDecisions
+	observed[1].Name = "app-01"
+	if err := ValidateReport(r, true); err != nil {
+		t.Fatalf("rejected zero-padded index or independent plain name: %v", err)
+	}
+	observed[1].Name = "other-1"
+	if err := ValidateReport(r, true); err == nil {
+		t.Error("accepted passing slice names and ordering without a shared base")
+	}
+	r.Environment.ObservedDecisions = observed[:1]
+	if err := ValidateReport(r, true); err == nil {
+		t.Error("accepted passing ordering with only one slice")
+	}
+	o, _, _ = decisionOptions(t, decisionSlice(0, "a"))
+	r, err = Run(t.Context(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Environment.ObservedDecisions[0].Name = "plain"
+	if err := ValidateReport(r, true); err == nil {
+		t.Error("accepted passing slice names with no numeric suffix")
+	}
+}
+
+func TestUnitSubmissionRejectsMixedEnvironmentsAndDuplicateUIDs(t *testing.T) {
+	o, _, _ := decisionOptions(t, decisionSlice(0, "a"), decisionSlice(1, "b"))
+	decisions, err := Run(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles := completeReport(t)
+	for _, tc := range []struct {
+		name   string
+		report ConformanceReport
+		change func(*Environment)
+	}{
+		{"decision namespace on inventory", profiles, func(e *Environment) { e.DecisionNamespace = testDecisions }},
+		{"blank scheduler", decisions, func(e *Environment) { e.SchedulerName = "  " }},
+		{"blank manager", profiles, func(e *Environment) { e.ClusterManager = "  " }},
+		{"scheduler on inventory", profiles, func(e *Environment) { e.SchedulerName = testScheduler }},
+		{"decisions on inventory", profiles, func(e *Environment) {
+			e.ObservedDecisions = decisions.Environment.ObservedDecisions
+		}},
+		{"inventory on decisions", decisions, func(e *Environment) { e.InventoryNamespace = testInventory }},
+		{"manager on decisions", decisions, func(e *Environment) { e.ClusterManager = testManager }},
+		{"count on decisions", decisions, func(e *Environment) { e.ExpectedClusters = -1 }},
+		{"profiles on decisions", decisions, func(e *Environment) {
+			e.ObservedProfiles = profiles.Environment.ObservedProfiles
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := tc.report
+			tc.change(&r.Environment)
+			if err := ValidateReport(r, true); err == nil {
+				t.Fatal("accepted inconsistent environment")
+			}
+		})
+	}
+	observed := decisions.Environment.ObservedDecisions
+	observed[1].UID = observed[0].UID
+	err = ValidateReport(decisions, true)
+	if err == nil || !strings.Contains(err.Error(), observed[0].UID) ||
+		!strings.Contains(err.Error(), observed[0].Name) || !strings.Contains(err.Error(), observed[1].Name) {
+		t.Fatalf("duplicate UID should identify both objects: %v", err)
+	}
+}
+
+func TestUnitReportPathConflictsPreserveEarlierFiles(t *testing.T) {
+	o, _, _ := decisionOptions(t, sampleDecision("d", testScheduler))
+	o.APIs = []string{ClusterProfileAPI, PlacementDecisionAPI}
+	o.ReportPerAPI = true
+	reports, err := RunAll(t.Context(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, multi := range []bool{false, true} {
+		dir := t.TempDir()
+		first, last := "report.html", "report.yaml"
+		if multi {
+			first, last = "report-clusterprofile.html", "report-placementdecision.yaml"
+		}
+		path := filepath.Join(dir, first)
+		if err := os.WriteFile(path, []byte("previous"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(dir, last), 0700); err != nil {
+			t.Fatal(err)
+		}
+		formats := []string{ReportFormatHTML, ReportFormatYAML}
+		// Before MkdirAll, a missing path component hides the conflict.
+		dir = filepath.Join(dir, "new") + string(os.PathSeparator) + ".."
+		if multi {
+			err = writeReports(dir, formats, true, reports)
+		} else {
+			err = WriteReports(dir, formats, false, reports[0])
+		}
+		if err == nil || !strings.Contains(err.Error(), last) {
+			t.Fatalf("expected conflict at %s, got %v", last, err)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != "previous" {
+			t.Fatalf("conflict at %s replaced %s: %v", last, first, err)
+		}
+	}
+}
+
+func TestUnitCLIRejectsOutputConflictBeforeObservation(t *testing.T) {
+	o, k, _ := sampleOptions(sampleProfile("a", testInventory, "id-a"))
+	o.ReportDirectory = t.TempDir()
+	o.ReportFormats = []string{ReportFormatHTML}
+	if err := os.Mkdir(filepath.Join(o.ReportDirectory, "report.html"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	viaNewDirectory := filepath.Join(o.ReportDirectory, "new") + string(os.PathSeparator) + ".."
+	for _, dir := range []string{o.ReportDirectory, viaNewDirectory} {
+		o.ReportDirectory = dir
+		if reports, err := runAll(t.Context(), defaults(o), true); err == nil || len(reports) != 0 || len(k.Actions()) != 0 {
+			t.Fatalf("CLI observed a cluster despite an output conflict: %v", err)
+		}
+	}
+	if _, err := RunAll(t.Context(), o); err != nil {
+		t.Fatalf("in-memory run required a writable output: %v", err)
+	}
+}
+
+func TestUnitCLIRejectsUnusableOutputDirectoryBeforeObservation(t *testing.T) {
+	o, k, _ := sampleOptions(sampleProfile("a", testInventory, "id-a"))
+	dir := t.TempDir()
+	o.ReportDirectory = filepath.Join(dir, "reports")
+	if err := os.Symlink(filepath.Join(dir, "missing"), o.ReportDirectory); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if reports, err := runAll(t.Context(), defaults(o), true); err == nil || len(reports) != 0 || len(k.Actions()) != 0 {
+		t.Fatalf("CLI attempted observation with a dangling output directory symlink: %v", err)
+	}
+}
+
+func TestUnitReportDirectoryKeepsWindowsDriveRelativePaths(t *testing.T) {
+	drive := filepath.VolumeName(t.TempDir())
+	if !strings.HasSuffix(drive, ":") {
+		t.Skip("requires a Windows drive")
+	}
+	base, err := reportBase(reportDirectoryPath(drive), nil, false, "")
+	if err != nil || filepath.Clean(base) != drive+"report" {
+		t.Fatalf("unexpected drive-relative report path %q: %v", base, err)
+	}
+}
+
+func TestUnitReportDirectoryResolvesParentAfterSymlink(t *testing.T) {
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "destination")
+	child := filepath.Join(destination, "child")
+	if err := os.MkdirAll(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(child, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	previous := filepath.Join(dir, "report.yaml")
+	if err := os.WriteFile(previous, []byte("unrelated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	o, _, _ := sampleOptions(sampleProfile("a", testInventory, "id-a"))
+	o.ReportDirectory = link + string(os.PathSeparator) + ".."
+	parent, err := os.Stat(o.ReportDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := os.Stat(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(parent, target) {
+		t.Skip("filesystem resolves .. before following the symlink")
+	}
+	o.ReportFormats = []string{ReportFormatYAML}
+	reports, err := runAll(t.Context(), defaults(o), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeReports(o.ReportDirectory, o.ReportFormats, false, reports); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(previous); err != nil || string(data) != "unrelated" {
+		t.Fatal("overwrote the report in the parent of the symlink")
+	}
+	var matrix bytes.Buffer
+	if err := GenerateMatrix(o.ReportDirectory, &matrix); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(matrix.String(), "[YAML](report.yaml)") {
+		t.Fatalf("matrix did not include the report at its relative path: %s", matrix.String())
+	}
+}
+
+func TestUnitHTMLFailureStillWritesYAML(t *testing.T) {
+	original := htmlReport
+	t.Cleanup(func() { htmlReport = original })
+	htmlReport = template.New("incomplete")
+
+	dir := t.TempDir()
+	r := completeReport(t)
+	formats := []string{ReportFormatHTML, ReportFormatYAML, ReportFormatHTML}
+	err := WriteReports(dir, formats, false, r)
+	if err == nil || strings.Count(err.Error(), "report.html") != 1 {
+		t.Fatalf("expected one HTML error for repeated format, got %v", err)
+	}
+	if got, err := ReadReport(filepath.Join(dir, "report.yaml")); err != nil || got.Date != r.Date {
+		t.Fatalf("expected YAML for the current run, got date %q, err=%v", got.Date, err)
+	}
+}
+
+func TestUnitWriteReportsReplacesLinkWithoutFollowingIt(t *testing.T) {
+	dir := t.TempDir()
+	path, target := filepath.Join(dir, "report.yaml"), filepath.Join(dir, "archive.yaml")
+	if err := os.WriteFile(target, []byte("archive"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := WriteReports(dir, []string{ReportFormatYAML}, false, completeReport(t)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadReport(path); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "archive" {
+		t.Fatal("replacing the report changed the link target")
+	}
+}
+
+func TestUnitMatrixSeparatesProfilesSharingAnAPIVersion(t *testing.T) {
+	o, _, _ := decisionOptions(t, sampleDecision("d", testScheduler))
+	o.APIs = []string{ClusterProfileAPI, PlacementDecisionAPI}
+	o.ReportPerAPI = true
+	reports, err := RunAll(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	for _, r := range reports {
+		if err := WriteReports(dir, []string{ReportFormatYAML}, true, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out bytes.Buffer
+	if err := GenerateMatrix(dir, &out); err != nil {
+		t.Fatal(err)
+	}
+	tables := strings.Split(out.String(), "\n## ")
+	if len(tables) != 3 {
+		t.Fatalf("expected separate profile tables:\n%s", out.String())
+	}
+	for i, tc := range []struct{ profile, column, namespace, filter, file string }{
+		{ProducerProfile, "Inventory", testInventory, testManager, "report-clusterprofile.yaml"},
+		{PlacementDecisionProducerProfile, "Decision namespace", testDecisions, testScheduler,
+			"report-placementdecision.yaml"},
+	} {
+		heading, table, _ := strings.Cut(tables[i+1], "\n")
+		if !strings.Contains(heading, tc.profile) || !strings.Contains(table, "| "+tc.column+" |") ||
+			!strings.Contains(table, "| "+tc.namespace+" | `\""+tc.filter+"\"` |") || !strings.Contains(table, tc.file) ||
+			strings.Count(table, "[YAML]") != 1 {
+			t.Errorf("wrong heading or results for %s:\n%s", tc.profile, tables[i+1])
+		}
+	}
+}
+
+func TestUnitMatrixPreservesLiteralFilters(t *testing.T) {
+	dir := t.TempDir()
+	o, _, _ := decisionOptions(t, sampleDecision("d", testScheduler))
+	r, err := Run(t.Context(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{
+		"east coast":  "`\"east coast\"`",
+		"east  coast": "`\"east\\x20\\x20coast\"`",
+		"east":        "`\"east\"`",
+		" east ":      "`\"\\x20east\\x20\"`",
+		"*east*":      "`\"*east*\"`",
+		"a`|b":        "`\"a\\x60\\x7cb\"`",
+		"":            "",
+	} {
+		r.Environment.SchedulerName = name
+		if err := WriteReports(dir, []string{ReportFormatYAML}, false, r); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := GenerateMatrix(dir, &out); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "| "+testDecisions+" | "+want+" |") {
+			t.Errorf("ambiguous filter %q: %s", name, out.String())
+		}
+	}
+}
+
 func TestUnitMatrixComparabilityAndPartial(t *testing.T) {
 	root := t.TempDir()
 	first := completeReport(t)
 	second := completeReport(t)
 	second.Implementation.Project = testOther
+	second.Implementation.Mode = "prod-__eu__-fleet"
 	second.Suite.Revision = strings.Repeat("c", 40)
 	second.Profiles[0].Tests[0].Outcome = Skipped
 	second.Profiles[0].Tests[0].Message = "not executed"
@@ -109,9 +532,9 @@ func TestUnitMatrixComparabilityAndPartial(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := out.String()
-	if strings.Count(s, "## multicluster.x-k8s.io/v1alpha2") != 2 || !strings.Contains(s, "| partial |") ||
+	if strings.Count(s, "\n\n## multicluster.x-k8s.io/v1alpha2") != 2 || !strings.Contains(s, "| partial |") ||
 		!strings.Contains(s, "| success |") ||
-		!strings.Contains(s, "| Result | Inventory |") ||
+		!strings.Contains(s, "| Result | Inventory |") || !strings.Contains(s, "`\"prod-__eu__-fleet\"`") ||
 		!strings.Contains(s, "first/report.yaml") {
 		t.Fatalf("unexpected matrix:\n%s", s)
 	}
@@ -177,7 +600,7 @@ func TestUnitHTMLReportIdentifiesPlacementDecisionOnSetupFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(html), "Scheduler:") || strings.Contains(string(html), "Manager:") ||
+	if !strings.Contains(string(html), "Scheduler filter:") || strings.Contains(string(html), "Manager filter:") ||
 		strings.Contains(string(html), "registration lifecycle") {
 		t.Error("setup failure report uses ClusterProfile metadata")
 	}

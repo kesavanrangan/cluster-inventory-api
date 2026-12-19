@@ -204,6 +204,8 @@ type ConformanceReport struct {
 
 // Options scopes an observation run. Injected clients allow downstream runners
 // to reuse their connection; neither client is used to mutate resources.
+// Supply Config or Kubeconfig/Context to build missing clients. Leave all
+// three unset when supplying both clients.
 // Each selected profile gets its own report, so selecting more than one
 // requires ReportPerAPI.
 type Options struct {
@@ -247,6 +249,7 @@ type profile struct {
 	observed func(Environment) (kind, namespace string, objects []ObjectReference)
 	// namespaceColumn heads the matrix column showing that namespace.
 	namespaceColumn string
-	// observe reads the implementation's output once and returns the check for each requirement.
-	observe func(context.Context, Options, *ConformanceReport) (func(Requirement) TestResult, error)
+	// observe returns a nil check on setup failure. If observation is interrupted,
+	// the check still reports completed work alongside the returned error.
+	observe func(context.Context, Options, *ConformanceReport, map[string]bool) (func(Requirement) TestResult, error)
 }
